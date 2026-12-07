@@ -251,8 +251,25 @@ textarea{resize:vertical;min-height:38px}
     </div>
     <button class="btn-ghost" onclick="App.showHome()">← Back</button>
   </div>
+  <div id="admin-entry" style="display:none;max-width:520px;margin:4px 0 14px">
+    <button class="btn" style="width:100%" onclick="App.openAdmin()">🛠 Admin Dashboard - all drafts &amp; usage report</button>
+  </div>
   <div id="drafts-halfway" class="draft-wrap"></div>
   <div id="drafts-downloaded" class="draft-wrap"></div>
+</div>
+
+<div class="wrap hidden" id="screen-admin">
+  <h2 class="sec">Admin Dashboard</h2>
+  <div class="card" style="max-width:900px">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <button class="btn" onclick="App.downloadUsageReport()">⬇ Download Usage Report (PDF)</button>
+      <button class="btn-ghost btn-sm" onclick="App.openAdmin()">↻ Refresh</button>
+      <button class="btn-ghost btn-sm" onclick="App.adminBack()">← Back</button>
+      <span id="admin-readonly" style="font-size:12px;color:#7fd08a;margin-left:auto">Read-only - nothing here can change or delete anyone's work</span>
+    </div>
+    <div id="admin-summary" style="font-size:13px;color:var(--ink);margin:6px 0 14px"></div>
+    <div id="admin-body"></div>
+  </div>
 </div>
 
 <div class="wrap hidden" id="screen-wcr">
@@ -846,8 +863,11 @@ async function draftSave(payload){
   try{
     const r=await fetch(WORKER_URL+"/draft-save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     const j=await r.json().catch(()=>({}));
+    // The worker can protectively SKIP a save that would blank a fuller draft. That is a
+    // SUCCESS for safety, not a failure - the good copy is kept. Surface it as such.
+    if(j&&j.protected)return {ok:false,protected:true,reason:j.reason||""};
     if(!r.ok||j.error)throw new Error(j.error||("HTTP "+r.status));
-    return {ok:true,id:j.id,kind:j.kind,updated:j.updated,expiresAt:j.expiresAt};
+    return {ok:true,id:j.id,kind:j.kind,createdAt:j.createdAt,updated:j.updated,expiresAt:j.expiresAt};
   }catch(e){return {ok:false,error:e.message};}
 }
 async function draftList(owner){
@@ -894,7 +914,9 @@ let BD_MEMBERS=[]; // member list buffer for the base data form
 let BD_EDITING=null; // project code currently being edited (null = new)
 
 const WORKER_URL="https://polished-lake-4911.radheya-supnekar.workers.dev";
+const ADMIN_EMP_IDS=["660"]; // Radheya Supnekar - admin dashboard + usage report
 let WCR_USER=null;
+let ADMIN_DATA=null; // last fetched admin snapshot
 let State={base:{},cover:null,history:{},tables:[],photos:[],signoff:{},recs:{text:"",clips:[],bullets:[]},dataTables:[],schedule:null,mandays:null,dwr:null,processed:false};
 // ---- Single-level Ctrl+Z-style undo ----
 // save() already stringifies State for localStorage, so we reuse that: UNDO holds
@@ -942,7 +964,9 @@ function setSaveStatus(kind,text){
   el.onclick = (kind==="failed") ? (()=>{ _saveFails=0; pushDraftNow(true); }) : null;
 }
 function clearSaveStatus(){const el=document.getElementById("save-status");if(el){el.className="save-pill";el.textContent="";el.onclick=null;}}
+let _adminMode=false; // when the admin is VIEWING someone's data, nothing may be written
 function scheduleDraftSave(){
+  if(_adminMode)return;                                 // admin viewing: never write
   const wcr=document.getElementById("screen-wcr");
   if(!wcr||wcr.classList.contains("hidden"))return;   // only while the builder is open
   if(!draftOwner())return;                             // need a signed-in user
@@ -952,6 +976,7 @@ function scheduleDraftSave(){
   _draftTimer=setTimeout(()=>pushDraftNow(),2000);     // 2s after the last change
 }
 async function pushDraftNow(force){
+  if(_adminMode)return;                                 // admin viewing: never write
   if(_draftTimer){clearTimeout(_draftTimer);_draftTimer=null;}
   if(_retryTimer){clearTimeout(_retryTimer);_retryTimer=null;}
   if(!force&&(!DRAFT.dirty||DRAFT.saving))return;
@@ -964,6 +989,13 @@ async function pushDraftNow(force){
     res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()});
   }catch(e){ res={ok:false,error:(e&&e.message)||"unknown"}; }
   DRAFT.saving=false;
+  if(res&&res.protected){
+    // The cloud kept a fuller version on purpose. Nothing is lost; don't retry-loop.
+    _saveFails=0;DRAFT.dirty=false;
+    setSaveStatus("saved","✓ Saved");
+    setTimeout(()=>{ if(!DRAFT.dirty&&!DRAFT.saving){const el=document.getElementById("save-status");if(el&&el.classList.contains("saved"))clearSaveStatus();} },2500);
+    return;
+  }
   if(res&&res.ok){
     DRAFT.id=res.id;DRAFT.kind=res.kind;State._expiresAt=res.expiresAt;
     _saveFails=0;
@@ -1046,7 +1078,7 @@ const App={
     toast("Resumed your in-progress WCR"+(code?(" for "+code):""));
     window.scrollTo(0,0);
   },
-  _hideAll(){["screen-home","screen-sm-gate","screen-wcr-gate","screen-base","screen-fetch","screen-wcr"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});},
+  _hideAll(){["screen-home","screen-sm-gate","screen-wcr-gate","screen-base","screen-fetch","screen-wcr","screen-admin"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});},
   showHome(){ if(DRAFT.dirty&&draftHasWork()){try{pushDraftNow(true);}catch(e){}} clearSaveStatus(); App._hideAll();document.getElementById("screen-home").classList.remove("hidden");document.getElementById("hdr-project").textContent="";window.scrollTo(0,0);},
 
   /* ---- Add Base Data (Service Manager) ---- */
@@ -1166,13 +1198,16 @@ const App={
   },
   // ---- render the two per-person draft lists on the Create-WCR screen ----
   async renderDraftLists(){
+    // show the Admin Dashboard entry only for the admin employee id(s)
+    const ae=document.getElementById("admin-entry");
+    if(ae)ae.style.display=(ADMIN_EMP_IDS.includes(String((WCR_USER&&WCR_USER.emp)||"")))?"block":"none";
     const hw=document.getElementById("drafts-halfway");
     const dl=document.getElementById("drafts-downloaded");
     if(!hw||!dl)return;
     const owner=draftOwner();
     if(!owner){hw.innerHTML="";dl.innerHTML="";return;}
-    hw.innerHTML=`<div class="draft-sec-h">Halfway drafts</div><div class="draft-sec-sub">WCRs left midway - Your existing progress is saved - pick it up from here.</div><div class="draft-sec-warn">Any draft untouched for more than 5 days will be auto deleted.</div><div class="draft-empty">Loading...</div>`;
-    dl.innerHTML=`<div class="draft-sec-h">Downloaded PDFs</div><div class="draft-sec-sub">Draft format of PDF you downloaded - You can edit this in case of corrections.</div><div class="draft-sec-warn">Any draft untouched for more than 5 days will be auto deleted.</div><div class="draft-empty">Loading...</div>`;
+    hw.innerHTML=`<div class="draft-sec-h">Halfway drafts</div><div class="draft-sec-sub">WCRs left midway - Your existing progress is saved - pick it up from here.</div><div class="draft-sec-warn">Any draft untouched for more than 8 days will be auto deleted.</div><div class="draft-empty">Loading...</div>`;
+    dl.innerHTML=`<div class="draft-sec-h">Downloaded PDFs</div><div class="draft-sec-sub">Draft format of PDF you downloaded - You can edit this in case of corrections.</div><div class="draft-sec-warn">Any draft untouched for more than 8 days will be auto deleted.</div><div class="draft-empty">Loading...</div>`;
     const res=await draftList(owner);
     const tiles=(arr,kind)=>{
       if(!arr.length)return `<div class="draft-empty">None yet.</div>`;
@@ -1206,7 +1241,127 @@ const App={
     };
     tick();App._cdTimer=setInterval(tick,1000);
   },
+  // ================= ADMIN DASHBOARD (read-only) =================
+  _adminEmp(){return String((WCR_USER&&WCR_USER.emp)||"");},
+  async _fetchAdminData(){
+    try{
+      const r=await fetch(WORKER_URL+"/admin-data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({admin:App._adminEmp()})});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok||j.error)throw new Error(j.error||("HTTP "+r.status));
+      return j;
+    }catch(e){return {error:e.message};}
+  },
+  async openAdmin(){
+    if(!ADMIN_EMP_IDS.includes(App._adminEmp())){toast("Admin only");return;}
+    _adminMode=true; // CRITICAL: while in admin view, the tool writes nothing
+    App._hideAll();document.getElementById("screen-admin").classList.remove("hidden");window.scrollTo(0,0);
+    document.getElementById("admin-summary").textContent="Loading all drafts and usage...";
+    document.getElementById("admin-body").innerHTML="";
+    const d=await App._fetchAdminData();
+    if(d.error){document.getElementById("admin-summary").textContent="Could not load: "+d.error;return;}
+    ADMIN_DATA=d;
+    App._renderAdmin(d);
+  },
+  adminBack(){
+    _adminMode=false; // leaving admin view - normal saving resumes for real editing
+    App._hideAll();document.getElementById("screen-fetch").classList.remove("hidden");window.scrollTo(0,0);
+  },
+  _renderAdmin(d){
+    const sum=document.getElementById("admin-summary");
+    const body=document.getElementById("admin-body");
+    sum.innerHTML=`<b>${d.totalDownloaded||0}</b> WCR(s) downloaded to date &nbsp;·&nbsp; <b>${(d.halfway||[]).length}</b> halfway draft(s) currently saved &nbsp;·&nbsp; <b>${(d.downloaded||[]).length}</b> downloaded draft(s) currently in storage`;
+    const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+    const dt=ms=>{if(!ms)return "-";const x=new Date(ms);return x.toLocaleDateString([],{day:"2-digit",month:"short",year:"numeric"})+" "+x.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});};
+    const tbl=(title,rows,cols)=>{
+      let h=`<div style="font-weight:700;color:var(--ink);margin:16px 0 6px">${title} <span style="color:var(--muted);font-weight:400">(${rows.length})</span></div>`;
+      if(!rows.length)return h+`<div style="color:var(--muted);font-size:12.5px;padding:6px 0">None.</div>`;
+      h+=`<div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12.5px">
+        <thead><tr>${cols.map(c=>`<th style="text-align:left;padding:6px 8px;border-bottom:1px solid var(--line2);color:var(--muted);white-space:nowrap">${c.h}</th>`).join("")}</tr></thead>
+        <tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td style="padding:6px 8px;border-bottom:1px solid var(--line)">${c.f(r)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+      return h;
+    };
+    // Halfway drafts currently saved (what you'd see logging in as them)
+    const hwCols=[
+      {h:"Person",f:r=>esc(r.ownerName||r.owner||"-")},
+      {h:"Project",f:r=>esc(r.code||"-")},
+      {h:"Customer",f:r=>esc(r.customer||"-")},
+      {h:"Engine",f:r=>esc(r.engine||"-")},
+      {h:"Created",f:r=>dt(r.created)},
+      {h:"Last edited",f:r=>dt(r.updated)}
+    ];
+    // Downloaded drafts currently in storage
+    const dlCols=hwCols;
+    // All-time download log (persists beyond auto-delete)
+    const logCols=[
+      {h:"Person",f:r=>esc(r.name||r.empId||"-")},
+      {h:"Project",f:r=>esc(r.code||"-")},
+      {h:"Customer",f:r=>esc(r.customer||"-")},
+      {h:"Engine",f:r=>esc(r.engine||"-")},
+      {h:"Created",f:r=>dt(r.createdAt)},
+      {h:"Downloaded",f:r=>dt(r.downloadedAt)}
+    ];
+    body.innerHTML=
+      tbl("Halfway drafts - currently saved",(d.halfway||[]),hwCols)+
+      tbl("Downloaded WCRs - all-time log",(d.downloads||[]),logCols)+
+      tbl("Downloaded drafts - currently in storage (editable copies)",(d.downloaded||[]),dlCols);
+  },
+  async downloadUsageReport(){
+    if(!ADMIN_EMP_IDS.includes(App._adminEmp())){toast("Admin only");return;}
+    toast("Building usage report...");
+    const d=ADMIN_DATA||await App._fetchAdminData();
+    if(d.error){alert("Could not build the report: "+d.error);return;}
+    try{ await App._ensurePdfLibs(); }catch(e){ alert("Could not load the PDF engine: "+(e.message||e)); return; }
+    const {jsPDF}=window.jspdf;
+    const doc=new jsPDF({unit:"pt",format:"a4"});
+    const W=doc.internal.pageSize.getWidth();
+    const now=new Date();
+    const dt=ms=>{if(!ms)return "-";const x=new Date(ms);return x.toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"});};
+    const dtt=ms=>{if(!ms)return "-";const x=new Date(ms);return x.toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"})+" "+x.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});};
+    // header
+    doc.setFont("helvetica","bold");doc.setFontSize(18);doc.setTextColor(16,42,67);
+    doc.text("WCR Usage Report",W/2,48,{align:"center"});
+    doc.setFont("helvetica","normal");doc.setFontSize(10);doc.setTextColor(120,120,120);
+    doc.text("Neptunus Power Plant Services Pvt. Ltd. | The Machine Reliability Expert",W/2,66,{align:"center"});
+    const gen=now.toLocaleDateString("en-GB",{weekday:"long",day:"numeric",month:"long",year:"numeric"})+" at "+now.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+    doc.text("Report generated on: "+gen,W/2,80,{align:"center"});
+    // orange rule
+    doc.setDrawColor(240,140,20);doc.setLineWidth(2);doc.line(40,92,W-40,92);
+    // summary line
+    const totalDl=d.totalDownloaded||0, totalHw=(d.halfway||[]).length;
+    doc.setFontSize(11);doc.setTextColor(30,30,30);
+    doc.text("Hello! This tool was used for creating "+totalDl+" Work Completion Report(s).",40,116);
+    doc.text(totalDl+" WCR(s) were downloaded to date, and "+totalHw+" halfway draft(s) are currently saved. Details below.",40,132);
+    // Table 1: downloaded WCRs (all-time)
+    const dlRows=(d.downloads||[]).map(r=>[r.name||r.empId||"-",r.code||"-",r.customer||"-",r.engine||"-",dt(r.createdAt),dtt(r.downloadedAt)]);
+    doc.autoTable({
+      startY:150,
+      head:[["Person","Project Code","Customer","Engine","Created","Downloaded"]],
+      body:dlRows.length?dlRows:[["-","-","-","-","-","No downloads logged yet"]],
+      styles:{fontSize:9,cellPadding:4,overflow:"linebreak"},
+      headStyles:{fillColor:[16,42,67],textColor:255},
+      alternateRowStyles:{fillColor:[245,247,249]},
+      margin:{left:40,right:40},
+      didDrawPage:()=>{ doc.setFontSize(12);doc.setFont("helvetica","bold");doc.setTextColor(16,42,67);doc.text("Downloaded WCRs (all-time)",40,doc.lastAutoTable?doc.lastAutoTable.startY-8:146); }
+    });
+    // Table 2: halfway drafts currently saved
+    let y=(doc.lastAutoTable&&doc.lastAutoTable.finalY)||160; y+=26;
+    doc.setFontSize(12);doc.setFont("helvetica","bold");doc.setTextColor(16,42,67);doc.text("Halfway drafts - currently saved",40,y);
+    const hwRows=(d.halfway||[]).map(r=>[r.ownerName||r.owner||"-",r.code||"-",r.customer||"-",r.engine||"-",dt(r.created),dtt(r.updated)]);
+    doc.autoTable({
+      startY:y+8,
+      head:[["Person","Project Code","Customer","Engine","Created","Last edited"]],
+      body:hwRows.length?hwRows:[["-","-","-","-","-","No halfway drafts"]],
+      styles:{fontSize:9,cellPadding:4,overflow:"linebreak"},
+      headStyles:{fillColor:[16,42,67],textColor:255},
+      alternateRowStyles:{fillColor:[245,247,249]},
+      margin:{left:40,right:40}
+    });
+    const fn="NPPS_WCR_Usage_Report_"+now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0")+"-"+String(now.getDate()).padStart(2,"0")+".pdf";
+    doc.save(fn);
+    toast("Usage report downloaded");
+  },
   async openDraft(kind,id){
+    _adminMode=false; // this is the person editing their own draft - saving is on
     const owner=draftOwner();if(!owner)return;
     toast("Opening draft...");
     const res=await draftGet(owner,kind,id);
@@ -2745,6 +2900,11 @@ ${text}`;
       if(prevKind==="halfway"&&prevId){try{await draftDelete(owner,"halfway",prevId);}catch(e){}}
       toast("Saved to your Downloaded drafts");
     }
+    // Log the download permanently for the usage report (survives the 8-day draft delete).
+    try{
+      fetch(WORKER_URL+"/usage-track",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({empId:owner,name:(WCR_USER&&WCR_USER.name)||"",code:(State.base&&State.base.code)||"",customer:(State.base&&State.base.customer)||"",engine:(State.base&&State.base.engine)||"",createdAt:(res&&res.createdAt)||Date.now()})});
+    }catch(e){}
   },
   _ensureDocxLib(){
     const load=src=>new Promise((res,rej)=>{if([...document.scripts].some(s=>s.src===src))return res();const s=document.createElement("script");s.src=src;s.onload=()=>res();s.onerror=()=>rej(new Error("fail "+src));document.head.appendChild(s);});
