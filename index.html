@@ -949,6 +949,60 @@ function load(){try{const s=localStorage.getItem("npps_niigata_wcr");if(s){State
 let DRAFT={kind:"halfway",id:null,dirty:false,saving:false};
 let _draftTimer=null;
 function draftMeta(){return {ownerName:(WCR_USER&&WCR_USER.name)||"",customer:(State.base&&State.base.customer)||"",engine:(State.base&&State.base.engine)||""};}
+// ---- Text-first autosave --------------------------------------------------------------
+// A long maintenance summary wiped off is the one thing that must never happen, so the
+// frequent cloud autosave carries ONLY the light text (tables, history, recommendations,
+// base data, DWR points, schedule, mandays, sign-off). The heavy photo/audio/PDF bytes are
+// dropped from this payload so it goes through even on a weak connection. Photos are saved
+// best-effort by a separate, quieter full save, and the worker preserves any media already
+// in the cloud when it receives one of these lite saves (so photos are not blanked).
+function draftStateLite(){
+  const s=Object.assign({},State);                                  // shallow (text shared by ref)
+  s.cover=null;
+  s.photos=Array.isArray(State.photos)?State.photos.map(p=>({title:p.title||"",desc:p.desc||"",refItem:p.refItem||"",refAct:p.refAct||""})):[];
+  if(State.recs){ s.recs=Object.assign({},State.recs); s.recs.clips=Array.isArray(State.recs.clips)?State.recs.clips.map(c=>({type:c.type||"",name:c.name||"",detecting:!!c.detecting,lang:c.lang||""})):[]; }
+  if(Array.isArray(State.dataTables)) s.dataTables=State.dataTables.map(dt=>{const d=Object.assign({},dt);d.images=Array.isArray(dt.images)?dt.images.map(im=>({name:im.name||""})):[];return d;});
+  if(State.dwr){ s.dwr=Object.assign({},State.dwr); if(s.dwr.dataUrl)s.dwr.dataUrl=""; }
+  s._lite=true;
+  return s;
+}
+// Cheap signature of the heavy media, so the best-effort full save only runs when photos/
+// audio actually changed (not after every keystroke). "0:0" means nothing heavy to sync.
+function _photoSig(){
+  let n=0,sz=0;
+  (State.photos||[]).forEach(p=>{if(p&&p.img){n++;sz+=p.img.length;}});
+  if(State.cover){n++;sz+=State.cover.length;}
+  ((State.recs&&State.recs.clips)||[]).forEach(c=>{if(c&&c.dataUrl){n++;sz+=c.dataUrl.length;}});
+  (State.dataTables||[]).forEach(dt=>((dt&&dt.images)||[]).forEach(im=>{if(im&&im.dataUrl){n++;sz+=im.dataUrl.length;}}));
+  if(State.dwr&&State.dwr.dataUrl)sz+=State.dwr.dataUrl.length;
+  return n+":"+sz;
+}
+let _photoTimer=null,_photoSaving=false,_lastPhotoSig="";
+function schedulePhotoSync(){
+  if(_adminMode)return;
+  if(_photoSig()==="0:0")return;                 // nothing heavy to upload
+  if(_photoSig()===_lastPhotoSig)return;         // photos unchanged since last full save
+  if(_photoTimer)clearTimeout(_photoTimer);
+  _photoTimer=setTimeout(()=>pushPhotosBestEffort(),8000);  // quietly, a few seconds after text is safe
+}
+// Best-effort FULL save (photos included). It never drives the save pill and never retry-loops:
+// the text is already safe via the lite save, so if this fails on a weak link we simply try
+// again next time photos change (or at download). Silent by design.
+async function pushPhotosBestEffort(){
+  if(_photoTimer){clearTimeout(_photoTimer);_photoTimer=null;}
+  if(_adminMode||_photoSaving||DRAFT.saving)return;
+  if(!draftOwner()||!draftHasWork())return;
+  if(!DRAFT.id)return;                            // wait until the lite save has created the draft
+  const sig=_photoSig();
+  if(sig==="0:0"||sig===_lastPhotoSig)return;
+  _photoSaving=true;
+  let res;
+  try{ res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()}); }
+  catch(e){ res={ok:false}; }
+  _photoSaving=false;
+  if(res&&(res.ok||res.protected)){ _lastPhotoSig=sig; if(res.ok&&res.id){DRAFT.id=res.id;DRAFT.kind=res.kind;} }
+  // on failure: stay silent; photos will be retried on the next change or at download time
+}
 function draftHasWork(){
   return State&&State.base&&(State.base.code||State.base.customer||State.base.engine)&&(
     (State.tables&&State.tables.length)||(State.history&&Object.keys(State.history).length)||
@@ -974,7 +1028,8 @@ function scheduleDraftSave(){
   if(!draftHasWork())return;                           // don't create empty drafts
   DRAFT.dirty=true;
   if(_draftTimer)clearTimeout(_draftTimer);
-  _draftTimer=setTimeout(()=>pushDraftNow(),2000);     // 2s after the last change
+  _draftTimer=setTimeout(()=>pushDraftNow(),2000);     // 2s after the last change (text)
+  schedulePhotoSync();                                 // photos follow, best-effort & quiet
 }
 async function pushDraftNow(force){
   if(_adminMode)return;                                 // admin viewing: never write
@@ -987,7 +1042,8 @@ async function pushDraftNow(force){
   setSaveStatus("saving","Saving...");
   let res;
   try{
-    res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()});
+    // TEXT-FIRST: send the light (photo-free) snapshot so this save is small and reliable.
+    res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:draftStateLite(),liteNoPhotos:true,meta:draftMeta()});
   }catch(e){ res={ok:false,error:(e&&e.message)||"unknown"}; }
   DRAFT.saving=false;
   if(res&&res.protected){
@@ -1000,6 +1056,7 @@ async function pushDraftNow(force){
   if(res&&res.ok){
     DRAFT.id=res.id;DRAFT.kind=res.kind;State._expiresAt=res.expiresAt;
     _saveFails=0;
+    schedulePhotoSync();                 // text is safe; now sync photos best-effort (DRAFT.id is set)
     setSaveStatus("saved","✓ Saved");
     // fade the "Saved" pill after a moment (only if nothing new is pending)
     setTimeout(()=>{ if(!DRAFT.dirty&&!DRAFT.saving){const el=document.getElementById("save-status");if(el&&el.classList.contains("saved"))clearSaveStatus();} },2500);
@@ -1033,10 +1090,13 @@ const App={
       const base=document.getElementById("screen-base");
       const busy=(wcr&&!wcr.classList.contains("hidden"))||(base&&!base.classList.contains("hidden"));
       // Last-ditch cloud save that survives the page going away: sendBeacon posts the
-      // draft even as the tab closes. Best-effort; the on-device copy is the real backstop.
+      // draft even as the tab closes. We send the LIGHT (text-only) snapshot here: sendBeacon
+      // caps payloads at ~64KB, so a photo-heavy full state would be silently dropped and the
+      // text lost. The light copy is small and gets through; photos are backed by the on-device
+      // copy and the best-effort full save during the session.
       if(wcr&&!wcr.classList.contains("hidden")&&DRAFT.dirty&&draftOwner()&&draftHasWork()){
         try{
-          const payload=JSON.stringify({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()});
+          const payload=JSON.stringify({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:draftStateLite(),liteNoPhotos:true,meta:draftMeta()});
           if(navigator.sendBeacon){navigator.sendBeacon(WORKER_URL+"/draft-save",new Blob([payload],{type:"application/json"}));}
         }catch(_){}
       }
@@ -1080,7 +1140,7 @@ const App={
     window.scrollTo(0,0);
   },
   _hideAll(){["screen-home","screen-sm-gate","screen-wcr-gate","screen-base","screen-fetch","screen-wcr","screen-admin"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});},
-  showHome(){ if(DRAFT.dirty&&draftHasWork()){try{pushDraftNow(true);}catch(e){}} clearSaveStatus(); App._hideAll();document.getElementById("screen-home").classList.remove("hidden");document.getElementById("hdr-project").textContent="";window.scrollTo(0,0);},
+  showHome(){ if(DRAFT.dirty&&draftHasWork()){try{pushDraftNow(true);}catch(e){}} try{pushPhotosBestEffort();}catch(e){} clearSaveStatus(); App._hideAll();document.getElementById("screen-home").classList.remove("hidden");document.getElementById("hdr-project").textContent="";window.scrollTo(0,0);},
 
   /* ---- Add Base Data (Service Manager) ---- */
   goAddBaseData(){App._hideAll();document.getElementById("screen-sm-gate").classList.remove("hidden");window.scrollTo(0,0);},
@@ -1375,6 +1435,7 @@ const App={
     State.signoff=State.signoff||{};State.recs=State.recs||{text:"",clips:[],bullets:[]};State.dataTables=State.dataTables||[];
     DRAFT={kind:rec.kind||kind,id:rec.id||id,dirty:false,saving:false};
     State._expiresAt=rec.expiresAt||0;
+    _lastPhotoSig=_photoSig();   // photos just loaded are already in the cloud; don't re-upload them
     UNDO=null;_committed=null;_txtKey=null;_undoBtn(false);
     try{localStorage.setItem("npps_niigata_wcr",JSON.stringify(State));_committed=JSON.stringify(State);}catch(e){}
     const code=(State.base&&State.base.code)||"";
@@ -1611,7 +1672,12 @@ const App={
   tset(ti,f,v){mark(f==="name"?"item name edit":(f+" edit"),"tset:"+ti+":"+f);State.tables[ti][f]=v;save();},
   addRow(ti){mark("added a row");const t=State.tables[ti];t.rows.push({activity:"",inScope:"",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:newRowCols(t)});App._reflow(ti);save();App.renderMaint();},
   addRowNoCols(ti){mark("added a row");State.tables[ti].rows.push({activity:"",inScope:"",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:[]});App._reflow(ti);save();App.renderMaint();},
-  delRow(ti,ri){if(State.tables[ti].rows.length<=1){toast("At least one row required");return;}mark("deleted an activity row");State.tables[ti].rows.splice(ri,1);save();App.renderMaint();},
+  delRow(ti,ri){const tb=State.tables[ti];if(!tb)return;if(tb.rows.length<=1){toast("At least one row required");return;}
+    // guard: a point with text should never vanish on a stray click (the row ✕ sits next to the
+    // per-cell remove ✕). Empty rows delete freely; rows with content ask first.
+    const r=tb.rows[ri];const hasText=r&&((r.activity||"").trim()||(r.comment||"").trim());
+    if(hasText&&!confirm("Remove this activity?\n\n\""+(r.activity||r.comment||"").toString().slice(0,120)+"\"\n\nThis deletes the whole point, not just a column."))return;
+    mark("deleted an activity row");tb.rows.splice(ri,1);save();App.renderMaint();},
   delTable(ti){if(!confirm("Remove this table?"))return;mark("removed item \""+(State.tables[ti].name||"untitled")+"\"");State.tables.splice(ti,1);save();App.renderMaint();if(State.processed)App.renderGenerated();},
   addCustom(){mark("added a custom table");State.tables.push(buildCustom());save();App.renderMaint();},
   /* ---- DWR Summary integration (optional; both templates) ---- */
@@ -1881,11 +1947,15 @@ const App={
         if(typeof data.excluded==="number")excludedTotal+=data.excluded;
       }
       App._dwrStop();
-      // merge groups with the same component; de-dup activities by text, keep {text,scope}
+      // merge groups with the same component; de-dup activities by text, keep {text,scope,date}
       const byComp=new Map();
       allGroups.forEach(g=>{const key=(g.component||"").trim();if(!key)return;
         if(!byComp.has(key))byComp.set(key,new Map());
-        (g.activities||[]).forEach(a=>{const act=App._dwrAct(a);const t=act.text.trim();if(t&&!byComp.get(key).has(t))byComp.get(key).set(t,act);});});
+        (g.activities||[]).forEach(a=>{const act=App._dwrAct(a);const t=act.text.trim();if(!t)return;const mp=byComp.get(key);
+          if(!mp.has(t)){mp.set(t,act);}
+          else{const prev=mp.get(t);
+            // keep the earliest valid date so cross-file duplicates order correctly (scope unchanged: first wins, as before)
+            if(App._isoDate(act.date)&&(!App._isoDate(prev.date)||act.date<prev.date))prev.date=act.date;}});});
       const merged=[...byComp.entries()].map(([component,mp])=>({component,activities:[...mp.values()]})).filter(g=>g.activities.length);
       State.dwr.groups=merged;State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.excluded=excludedTotal;
       save();App.renderDWR();App.renderMaint();
@@ -1934,8 +2004,8 @@ const App={
   // Normalise a DWR activity to {text,scope}. New shape is {text,scope}; older data
   // may be a plain string (treated as in-scope).
   _dwrAct(a){
-    if(a&&typeof a==="object")return {text:(a.text||"").toString(),scope:(a.scope==="additional"?"additional":"in")};
-    return {text:(a||"").toString(),scope:"in"};
+    if(a&&typeof a==="object")return {text:(a.text||"").toString(),scope:(a.scope==="additional"?"additional":"in"),date:(a.date||"").toString()};
+    return {text:(a||"").toString(),scope:"in",date:""};
   },
   // default In-Scope + Status for a DWR row, from its scope source (editable afterwards)
   _dwrDefaults(scope){
@@ -1991,11 +2061,12 @@ const App={
             const a=App._dwrAct(raw);if(!a.text)return;
             if(!App._coversActivity(existing,a.text)){
               const def=App._dwrDefaults(a.scope);
-              t.rows.push({activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:rowColsFor(it.id,a.text,it._src),_dwr:true});
+              t.rows.push({activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:rowColsFor(it.id,a.text,it._src),_dwr:true,_dwrDate:a.date||""});
               existing.push(a.text);prefillCount++;
             }
           });
           App._reflowRows(t);
+          App._dateSortRows(t);     // final: DWR rows in date order (earliest first)
         }
         State.tables.push(t);
       });
@@ -2005,10 +2076,12 @@ const App={
         const nm=(nameInput&&nameInput.value.trim())||g.component;
         const t=buildCustom();t.name=nm;
         t.rows=g.activities.map(raw=>{const a=App._dwrAct(raw);const def=App._dwrDefaults(a.scope);
-          return {activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:defaultRowCols(),_dwr:true};}).filter(r=>r.activity);
+          return {activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:defaultRowCols(),_dwr:true,_dwrDate:a.date||""};}).filter(r=>r.activity);
+        App._dateSortRows(t);       // date order within this new table
         if(!t.rows.length)t.rows=[{activity:"",inScope:"",status:"",calibration:"",replaced:"",comment:"",cols:defaultRowCols()}];
         State.tables.push(t);newTables++;
       });
+      App._dateOrderTables();       // order DWR-sourced tables by their earliest date
       save();App.closePicker();App.renderMaint();
       const bits=[];
       if(picks.length)bits.push(picks.length+" item table(s)");
@@ -2018,6 +2091,27 @@ const App={
     }catch(err){alert("Could not add tables: "+err.message);}
   },
   _reflowRows(t){const has=r=>(Array.isArray(r.cols)?r.cols.length:2)>0;t.rows.sort((x,y)=>has(y)-has(x));},
+  _isoDate(d){return typeof d==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d);},
+  // Order the rows of a DWR-sourced table by date (earliest first); undated rows keep their
+  // original order and trail the dated ones. No-op on tables with no DWR dates, so plain/
+  // non-DWR tables are never touched. Dates are used for ordering only and never displayed.
+  _dateSortRows(t){
+    if(!t||!Array.isArray(t.rows)||t.rows.length<2)return;
+    if(!t.rows.some(r=>r&&App._isoDate(r._dwrDate)))return;
+    const idx=new Map();t.rows.forEach((r,i)=>idx.set(r,i));
+    const key=r=>App._isoDate(r&&r._dwrDate)?r._dwrDate:"9999-12-31";
+    t.rows.sort((a,b)=>{const ka=key(a),kb=key(b);if(ka<kb)return -1;if(ka>kb)return 1;return idx.get(a)-idx.get(b);});
+  },
+  // Order the tables by the earliest date of any DWR row they contain (earliest first).
+  // Tables with no DWR date keep their original order and trail. No-op when no table has a
+  // DWR date, so a report built without DWR integration keeps its exact table order.
+  _dateOrderTables(){
+    if(!Array.isArray(State.tables)||State.tables.length<2)return;
+    const earliest=t=>{let e="";((t&&t.rows)||[]).forEach(r=>{const d=r&&r._dwrDate;if(App._isoDate(d)&&(!e||d<e))e=d;});return e||"9999-12-31";};
+    if(!State.tables.some(t=>earliest(t)!=="9999-12-31"))return;
+    const idx=new Map();State.tables.forEach((t,i)=>idx.set(t,i));
+    State.tables.sort((a,b)=>{const ka=earliest(a),kb=earliest(b);if(ka<kb)return -1;if(ka>kb)return 1;return idx.get(a)-idx.get(b);});
+  },
   process(){State.processed=true;save();App.renderGenerated();toast("Scope & Executive Summary updated");const es=document.getElementById("exec-slot");if(es&&es.innerHTML)es.scrollIntoView({behavior:"smooth",block:"center"});},
   renderGenerated(){
     const scope=[];State.tables.forEach(t=>{const rows=t.rows.filter(r=>(r.inScope||"").toLowerCase()==="yes"&&(r.activity||"").trim());if(rows.length)scope.push({name:t.name||"(unnamed)",acts:rows.map(r=>scopeInstruction(r.activity))});});
@@ -3268,11 +3362,30 @@ ${text}`;
 
     // ---- running header + footer on EVERY page (incl. blank + manually-added pages) ----
     const PageNumber=window.docx.PageNumber, Header=window.docx.Header, Footer=window.docx.Footer;
-    const hdrChildren=[new Paragraph({children:[new TextRun({text:"Work Completion Report"+(b.customer?(" - "+b.customer):""),bold:true,color:NAVY,size:18})]}),
-      new Paragraph({spacing:{after:40},border:{bottom:{style:BorderStyle.SINGLE,size:10,color:"E8801C"}},children:[new TextRun({text:"Project: "+(b.code||""),color:"5A5A5A",size:14})]})];
-    // embed logo top-right if available
-    let logoImg=null; try{ logoImg=await App._imgForDocx(LOGO_B64,300,0.9);}catch(e){}
-    const header=new Header({children:hdrChildren});
+    const VerticalAlign=window.docx.VerticalAlign;
+    // the two text lines (title + project); the orange rule is a separate full-width line below
+    const titlePara=new Paragraph({children:[new TextRun({text:"Work Completion Report"+(b.customer?(" - "+b.customer):""),bold:true,color:NAVY,size:18})]});
+    const projPara =new Paragraph({children:[new TextRun({text:"Project: "+(b.code||""),color:"5A5A5A",size:14})]});
+    const rulePara =new Paragraph({spacing:{after:40},border:{bottom:{style:BorderStyle.SINGLE,size:10,color:"E8801C"}},children:[new TextRun({text:"",size:2})]});
+    // logo fitted to ~2 text-lines tall so the header height (and pagination) does not shift
+    let logoImg=null; try{ logoImg=await App._imgForDocx(LOGO_B64,150,0.92);}catch(e){}
+    let header;
+    if(logoImg&&logoImg.bytes&&logoImg.w&&logoImg.h){
+      const noB={style:BorderStyle.NONE,size:0,color:"FFFFFF"};
+      const cellBorders={top:noB,bottom:noB,left:noB,right:noB};
+      const tblBorders=Object.assign({insideHorizontal:noB,insideVertical:noB},cellBorders);
+      const hdrTable=new Table({
+        width:{size:100,type:WidthType.PERCENTAGE},
+        borders:tblBorders,
+        rows:[new TableRow({children:[
+          new TableCell({width:{size:70,type:WidthType.PERCENTAGE},borders:cellBorders,verticalAlign:VerticalAlign.CENTER,margins:{top:0,bottom:0,left:0,right:0},children:[titlePara,projPara]}),
+          new TableCell({width:{size:30,type:WidthType.PERCENTAGE},borders:cellBorders,verticalAlign:VerticalAlign.CENTER,margins:{top:0,bottom:0,left:0,right:0},children:[new Paragraph({alignment:AlignmentType.RIGHT,children:[new ImageRun({type:(logoImg.ext||"jpg"),data:logoImg.bytes,transformation:{width:logoImg.w,height:logoImg.h}})]})]})
+        ]})]
+      });
+      header=new Header({children:[hdrTable,rulePara]});
+    } else {
+      header=new Header({children:[titlePara,projPara,rulePara]});
+    }
     const footer=new Footer({children:[
       new Paragraph({alignment:AlignmentType.CENTER,children:[new TextRun({text:"Neptunus Power Plant Services Pvt. Ltd. | A-554/555, TTC Industrial Area, MIDC, Mahape, Navi Mumbai - 400 710",color:NAVY,size:11})]}),
       new Paragraph({alignment:AlignmentType.CENTER,children:[new TextRun({text:"Tel: +91 95944 10707 | info@neptunus-power.com | [www.neptunus-power.com](https://www.neptunus-power.com)",color:"5A5A5A",size:11})]}),
