@@ -962,8 +962,25 @@ function draftStateLite(){
   s.photos=Array.isArray(State.photos)?State.photos.map(p=>({title:p.title||"",desc:p.desc||"",refItem:p.refItem||"",refAct:p.refAct||""})):[];
   if(State.recs){ s.recs=Object.assign({},State.recs); s.recs.clips=Array.isArray(State.recs.clips)?State.recs.clips.map(c=>({type:c.type||"",name:c.name||"",detecting:!!c.detecting,lang:c.lang||""})):[]; }
   if(Array.isArray(State.dataTables)) s.dataTables=State.dataTables.map(dt=>{const d=Object.assign({},dt);d.images=Array.isArray(dt.images)?dt.images.map(im=>({name:im.name||""})):[];return d;});
-  if(State.dwr){ s.dwr=Object.assign({},State.dwr); if(s.dwr.dataUrl)s.dwr.dataUrl=""; }
+  s.dwr=_dwrNoBytes(State.dwr);     // drop the raw DWR PDF bytes (single + bulk) - the big one
   s._lite=true;
+  return s;
+}
+// A DWR object with the heavy raw PDF bytes removed but the extracted result (groups, counts,
+// file NAMES) kept. The raw PDFs can be tens of MB for a 20+ file batch and are never needed
+// once the points are integrated, so they must never go to the cloud.
+function _dwrNoBytes(dwr){
+  if(!dwr||typeof dwr!=="object")return dwr||null;
+  const d=Object.assign({},dwr);
+  if(d.dataUrl)d.dataUrl="";
+  if(Array.isArray(dwr.files))d.files=dwr.files.map(f=>({name:(f&&f.name)||""}));
+  return d;
+}
+// A FULL snapshot (photos/audio/table images kept) but still WITHOUT the raw DWR PDF bytes.
+// Used for the best-effort photo sync and the on-download keepsake, so neither ever ships 26 PDFs.
+function draftStateFull(){
+  const s=Object.assign({},State);
+  s.dwr=_dwrNoBytes(State.dwr);
   return s;
 }
 // Cheap signature of the heavy media, so the best-effort full save only runs when photos/
@@ -997,7 +1014,7 @@ async function pushPhotosBestEffort(){
   if(sig==="0:0"||sig===_lastPhotoSig)return;
   _photoSaving=true;
   let res;
-  try{ res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()}); }
+  try{ res=await draftSave({owner:draftOwner(),id:DRAFT.id,kind:DRAFT.kind,code:(State.base&&State.base.code)||"",state:draftStateFull(),meta:draftMeta()}); }
   catch(e){ res={ok:false}; }
   _photoSaving=false;
   if(res&&(res.ok||res.protected)){ _lastPhotoSig=sig; if(res.ok&&res.id){DRAFT.id=res.id;DRAFT.kind=res.kind;} }
@@ -1881,6 +1898,7 @@ const App={
       App._dwrStop();
       const groups=Array.isArray(data.groups)?data.groups:[];
       State.dwr.groups=groups;State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.mode=mode;State.dwr.excluded=(typeof data.excluded==="number"?data.excluded:0);
+      if(State.dwr.dataUrl)State.dwr.dataUrl="";   // raw PDF no longer needed - keep the draft light
       save();App.renderDWR();App.renderMaint();
       const nA=groups.reduce((s,g)=>s+(g.activities?g.activities.length:0),0);
       const exc=State.dwr.excluded||0;
@@ -1958,6 +1976,10 @@ const App={
             if(App._isoDate(act.date)&&(!App._isoDate(prev.date)||act.date<prev.date))prev.date=act.date;}});});
       const merged=[...byComp.entries()].map(([component,mp])=>({component,activities:[...mp.values()]})).filter(g=>g.activities.length);
       State.dwr.groups=merged;State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.excluded=excludedTotal;
+      // The raw PDFs have done their job - drop their bytes now (keep names/count) so the draft
+      // stops carrying tens of MB. This is what kept the cloud save failing and the tool slow
+      // with 20+ DWRs. The integrated points live in State.dwr.groups and the tables.
+      if(Array.isArray(State.dwr.files))State.dwr.files=State.dwr.files.map(f=>({name:(f&&f.name)||""}));
       save();App.renderDWR();App.renderMaint();
       const nA=merged.reduce((s,g)=>s+g.activities.length,0);
       const excMsg=excludedTotal?(" ("+excludedTotal+" meeting/discussion item"+(excludedTotal===1?"":"s")+" excluded)"):"";
@@ -2987,7 +3009,7 @@ ${text}`;
     const owner=draftOwner();
     const prevKind=DRAFT.kind, prevId=DRAFT.id;
     // save as a NEW downloaded draft (fresh id + timestamp -> re-downloads accumulate)
-    const res=await draftSave({owner,id:null,kind:"downloaded",code:(State.base&&State.base.code)||"",state:State,meta:draftMeta()});
+    const res=await draftSave({owner,id:null,kind:"downloaded",code:(State.base&&State.base.code)||"",state:draftStateFull(),meta:draftMeta()});
     if(res.ok){
       DRAFT={kind:"downloaded",id:res.id,dirty:false,saving:false};
       State._expiresAt=res.expiresAt;
@@ -3362,30 +3384,33 @@ ${text}`;
 
     // ---- running header + footer on EVERY page (incl. blank + manually-added pages) ----
     const PageNumber=window.docx.PageNumber, Header=window.docx.Header, Footer=window.docx.Footer;
-    const VerticalAlign=window.docx.VerticalAlign;
-    // the two text lines (title + project); the orange rule is a separate full-width line below
-    const titlePara=new Paragraph({children:[new TextRun({text:"Work Completion Report"+(b.customer?(" - "+b.customer):""),bold:true,color:NAVY,size:18})]});
+    // The logo is a FLOATING image pinned to the top-right of the header. Floating images take
+    // no part in text flow, so the title/project lines render exactly as they did before the
+    // logo existed (no tables, nothing that can collapse). Renders consistently in Word and
+    // Google Docs. If the logo can't be prepared, the header is just the original text - never broken.
+    let logoRun=null;
+    try{
+      const li=await App._imgForDocx(LOGO_B64,150,0.92);
+      if(li&&li.bytes&&li.w&&li.h){
+        const dx=window.docx;
+        logoRun=new ImageRun({
+          type:(li.ext||"jpg"),data:li.bytes,
+          transformation:{width:li.w,height:li.h},
+          floating:{
+            horizontalPosition:{relative:dx.HorizontalPositionRelativeFrom.MARGIN,align:dx.HorizontalPositionAlign.RIGHT},
+            verticalPosition:{relative:dx.VerticalPositionRelativeFrom.PARAGRAPH,offset:0},
+            wrap:{type:dx.TextWrappingType.NONE},
+            allowOverlap:true,behindDocument:false
+          }
+        });
+      }
+    }catch(e){ logoRun=null; }
+    // title line carries the floating logo (if any) alongside the title text; the logo floats
+    // right while the text stays left - they never fight for width.
+    const titlePara=new Paragraph({children:(logoRun?[logoRun]:[]).concat([new TextRun({text:"Work Completion Report"+(b.customer?(" - "+b.customer):""),bold:true,color:NAVY,size:18})])});
     const projPara =new Paragraph({children:[new TextRun({text:"Project: "+(b.code||""),color:"5A5A5A",size:14})]});
     const rulePara =new Paragraph({spacing:{after:40},border:{bottom:{style:BorderStyle.SINGLE,size:10,color:"E8801C"}},children:[new TextRun({text:"",size:2})]});
-    // logo fitted to ~2 text-lines tall so the header height (and pagination) does not shift
-    let logoImg=null; try{ logoImg=await App._imgForDocx(LOGO_B64,150,0.92);}catch(e){}
-    let header;
-    if(logoImg&&logoImg.bytes&&logoImg.w&&logoImg.h){
-      const noB={style:BorderStyle.NONE,size:0,color:"FFFFFF"};
-      const cellBorders={top:noB,bottom:noB,left:noB,right:noB};
-      const tblBorders=Object.assign({insideHorizontal:noB,insideVertical:noB},cellBorders);
-      const hdrTable=new Table({
-        width:{size:100,type:WidthType.PERCENTAGE},
-        borders:tblBorders,
-        rows:[new TableRow({children:[
-          new TableCell({width:{size:70,type:WidthType.PERCENTAGE},borders:cellBorders,verticalAlign:VerticalAlign.CENTER,margins:{top:0,bottom:0,left:0,right:0},children:[titlePara,projPara]}),
-          new TableCell({width:{size:30,type:WidthType.PERCENTAGE},borders:cellBorders,verticalAlign:VerticalAlign.CENTER,margins:{top:0,bottom:0,left:0,right:0},children:[new Paragraph({alignment:AlignmentType.RIGHT,children:[new ImageRun({type:(logoImg.ext||"jpg"),data:logoImg.bytes,transformation:{width:logoImg.w,height:logoImg.h}})]})]})
-        ]})]
-      });
-      header=new Header({children:[hdrTable,rulePara]});
-    } else {
-      header=new Header({children:[titlePara,projPara,rulePara]});
-    }
+    const header=new Header({children:[titlePara,projPara,rulePara]});
     const footer=new Footer({children:[
       new Paragraph({alignment:AlignmentType.CENTER,children:[new TextRun({text:"Neptunus Power Plant Services Pvt. Ltd. | A-554/555, TTC Industrial Area, MIDC, Mahape, Navi Mumbai - 400 710",color:NAVY,size:11})]}),
       new Paragraph({alignment:AlignmentType.CENTER,children:[new TextRun({text:"Tel: +91 95944 10707 | info@neptunus-power.com | [www.neptunus-power.com](https://www.neptunus-power.com)",color:"5A5A5A",size:11})]}),
