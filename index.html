@@ -786,6 +786,55 @@ function buildTable(item){
   return {id:"t_"+item.id+"_"+Date.now()+Math.floor(Math.random()*999),itemId:item.id,name:item.name,rows,note:"",critical:"",action:"",_src:src};
 }
 function buildCustom(){return {id:"t_custom_"+Date.now(),itemId:null,custom:true,name:"",rows:[{activity:"",inScope:"",status:"",calibration:"",replaced:"",comment:"",cols:defaultRowCols()}],note:"",critical:"",action:""};}
+// ---- Component clubbing -------------------------------------------------------------------
+// The library splits some components into "Component - sub-aspect" items (e.g. six "Cylinder
+// Heads - X"). For the picker and the Maintenance Summary we club those back into ONE component,
+// so the person ticks "Cylinder Heads" once and gets a single table. Fuel-injection sub-aspects
+// are carved OUT of their parent so fuel injection stays its own component (tech team's call).
+function _compOf(item){
+  const nm=((item&&item.name)||"").toString();
+  const parts=nm.split(/\s+[-\u2013\u2014]\s+/);                 // split on " - ", " – ", " — "
+  const comp=(parts.length>=2?parts[0]:nm).trim();
+  const sub =(parts.length>=2?parts.slice(1).join(" - "):"").trim();
+  if(/fuel\s*inj|injector/i.test(sub))return "Fuel Injection Valves";   // carve fuel injection out
+  return comp||nm.trim();
+}
+// Club the current engine's library items into components, preserving first-seen order + section.
+function _components(){
+  const map=new Map();
+  curItems().forEach(it=>{const key=_compOf(it);
+    if(!map.has(key))map.set(key,{key,name:key,section:it.section,items:[]});
+    map.get(key).items.push(it);});
+  return [...map.values()];
+}
+// Build ONE table for a whole component. When the DWRs have work for it, the rows are the
+// DWR-derived (worker-condensed) activities - one line per sub-aspect, deduped. With no DWR
+// match, it falls back to the component's standard scope (its sub-items' template activities),
+// deduped, defaulting In Scope = Yes / Status = Done.
+function buildComponentTable(comp){
+  const items=(comp&&comp.items)||[];
+  const rep=items[0]||{id:null};
+  const src=rep._src||null;
+  const dg=(State.dwr&&State.dwr.done)?App.dwrGroupForComponent(comp):null;
+  const rows=[],seen=[];
+  if(dg&&dg.activities&&dg.activities.length){
+    dg.activities.forEach(raw=>{const a=App._dwrAct(raw);if(!a.text)return;
+      if(App._coversActivity(seen,a.text))return;
+      const def=App._dwrDefaults(a.scope);
+      rows.push({activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:rowColsFor(rep.id,a.text,src),_dwr:true,_dwrDate:a.date||""});
+      seen.push(a.text);});
+  } else {
+    items.forEach(it=>{(it.activities||[]).forEach(a=>{ if(!a||App._coversActivity(seen,a))return;
+      rows.push({activity:a,inScope:"Yes",status:"Done",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:rowColsFor(it.id,a,it._src||src)});
+      seen.push(a);});});
+  }
+  if(!rows.length)rows.push({activity:"",inScope:"",status:"",calibration:"",replaced:"",comment:"",cols:defaultRowCols()});
+  const t={id:"t_"+((comp&&comp.key)||"c").replace(/[^a-z0-9]/gi,"_")+"_"+Date.now()+Math.floor(Math.random()*999),
+    itemId:(items.length===1?rep.id:null),component:(comp&&comp.key)||"",itemIds:items.map(i=>i.id),
+    name:(comp&&comp.name)||"",rows,note:"",critical:"",action:"",_src:src};
+  App._reflowRows(t);App._dateSortRows(t);
+  return t;
+}
 const E=s=>(s==null?"":String(s)).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 // Tidy shabby PASTED text without changing any words: strip stray bullet glyphs,
 // join mid-sentence line breaks, collapse doubled spaces, keep real paragraph breaks.
@@ -2009,6 +2058,16 @@ const App={
     if(best&&bs>=0.5)return {group:best,score:bs};
     return null;
   },
+  // Best DWR group for a whole clubbed component: match on the component name OR any of its
+  // sub-item names (so "Cylinder Heads" matches a DWR "Cylinder Head" group).
+  dwrGroupForComponent(comp){
+    const d=State.dwr;if(!d||!d.done||!d.groups||!d.groups.length||!comp)return null;
+    let best=null,bs=0;
+    d.groups.forEach(g=>{let s=App._matchScore(g.component,comp.name);
+      (comp.items||[]).forEach(it=>{const si=App._matchScore(g.component,it.name);if(si>s)s=si;});
+      if(s>bs){bs=s;best=g;}});
+    return (best&&bs>=0.5)?best:null;
+  },
   // which DWR components matched NO library item -> offered as "add" tables
   dwrUnmatchedGroups(){
     const d=State.dwr;if(!d||!d.done||!d.groups)return [];
@@ -2070,15 +2129,16 @@ const App={
     return {inScope:"Yes",status:"Done"};
   },
   openPicker(){
-    const used=new Set(State.tables.map(t=>t.itemId).filter(Boolean));let body="";
+    const comps=_components();                               // clubbed: one entry per component
+    const usedComp=new Set(State.tables.map(t=>t.component).filter(Boolean));let body="";
     const dwrOn=!!(State.dwr&&State.dwr.done&&State.dwr.groups&&State.dwr.groups.length);
-    curSections().forEach(sec=>{const items=curItems().filter(i=>i.section===sec);if(!items.length)return;
+    curSections().forEach(sec=>{const cs=comps.map((c,ci)=>({c,ci})).filter(x=>x.c.section===sec);if(!cs.length)return;
       body+=`<div class="pick-sec">${E(sec)}</div>`;
-      items.forEach(it=>{const a=used.has(it.id);
-        const m=dwrOn?App.dwrGroupForItem(it.id,it.name):null;
+      cs.forEach(({c,ci})=>{const a=usedComp.has(c.key);
+        const m=dwrOn?App.dwrGroupForComponent(c):null;
         const yellow=m&&!a;
         const tag=a?' <em style="font-size:11px;color:#8aa">- added</em>':(yellow?' <em class="dwr-tag">● in DWRs</em>':'');
-        body+=`<label class="pick-row ${a?'disabled':''} ${yellow?'dwr-hit':''}"><input type="checkbox" data-id="${it.id}" ${a?'checked disabled':''}/><span>${E(it.name)}${tag}</span></label>`;});});
+        body+=`<label class="pick-row ${a?'disabled':''} ${yellow?'dwr-hit':''}"><input type="checkbox" data-comp="${ci}" ${a?'checked disabled':''}/><span>${E(c.name)}${tag}</span></label>`;});});
     // unmatched DWR groups -> approve-to-add
     let extra="";
     if(dwrOn){
@@ -2101,29 +2161,17 @@ const App={
   confirmPicker(){
     try{
       const m=document.getElementById("picker");if(!m)return;
-      const picks=[...m.querySelectorAll("input[type=checkbox][data-id]:checked:not(:disabled)")].map(c=>c.getAttribute("data-id"));
+      const comps=_components();
+      const compPicks=[...m.querySelectorAll("input[type=checkbox][data-comp]:checked:not(:disabled)")].map(c=>parseInt(c.getAttribute("data-comp"),10));
       const dwrPicks=[...m.querySelectorAll("input[type=checkbox][data-dwr]:checked")].map(c=>parseInt(c.getAttribute("data-dwr"),10));
       const um=(State.dwr&&State.dwr.done)?App.dwrUnmatchedGroups():[];
       mark("added maintenance item(s)");
-      let prefillCount=0,newTables=0;
-      // 1) library items - build table, then pre-fill DWR activities not already covered
-      picks.forEach(id=>{const it=curItems().find(i=>i.id===id);if(!it)return;
-        const t=buildTable(it);
-        const mg=(State.dwr&&State.dwr.done)?App.dwrGroupForItem(it.id,it.name):null;
-        if(mg&&mg.group&&mg.group.activities){
-          const existing=t.rows.map(r=>r.activity);
-          mg.group.activities.forEach(raw=>{
-            const a=App._dwrAct(raw);if(!a.text)return;
-            if(!App._coversActivity(existing,a.text)){
-              const def=App._dwrDefaults(a.scope);
-              t.rows.push({activity:a.text,inScope:def.inScope,status:def.status,calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:rowColsFor(it.id,a.text,it._src),_dwr:true,_dwrDate:a.date||""});
-              existing.push(a.text);prefillCount++;
-            }
-          });
-          App._reflowRows(t);
-          App._dateSortRows(t);     // final: DWR rows in date order (earliest first)
-        }
-        State.tables.push(t);
+      let prefillCount=0,newTables=0,compTables=0;
+      // 1) clubbed components -> ONE table each (DWR-driven rows when matched, else standard scope)
+      compPicks.forEach(ci=>{const comp=comps[ci];if(!comp)return;
+        const t=buildComponentTable(comp);
+        State.tables.push(t);compTables++;
+        if(t.rows.some(r=>r._dwr))prefillCount+=t.rows.filter(r=>r._dwr).length;
       });
       // 2) approved unmatched DWR groups -> new custom tables with DWR activities pre-filled
       dwrPicks.forEach(gi=>{const g=um[gi];if(!g)return;
@@ -2139,9 +2187,9 @@ const App={
       App._dateOrderTables();       // order DWR-sourced tables by their earliest date
       save();App.closePicker();App.renderMaint();
       const bits=[];
-      if(picks.length)bits.push(picks.length+" item table(s)");
+      if(compTables)bits.push(compTables+" component table(s)");
       if(newTables)bits.push(newTables+" DWR table(s)");
-      if(prefillCount)bits.push(prefillCount+" DWR activity(ies) pre-filled");
+      if(prefillCount)bits.push(prefillCount+" DWR activity(ies)");
       toast(bits.length?("Added: "+bits.join(", ")):"Nothing ticked");
     }catch(err){alert("Could not add tables: "+err.message);}
   },
