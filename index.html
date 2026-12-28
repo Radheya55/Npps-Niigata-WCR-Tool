@@ -778,9 +778,10 @@ function niigataRowCols(itemId,activity){
 
 function buildTable(item){
   const src=item._src||null;
-  // Picked library items default to In Scope = Yes (the person chose to include them),
-  // which saves them setting it on every row. Status is left for them to pick.
-  let rows=item.activities.map(a=>({activity:a,inScope:"Yes",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:rowColsFor(item.id,a,src)}));
+  // Picked library items default to In Scope = Yes AND Status = Done - the person selected
+  // the item because they worked on it, so this saves setting both on every row. Both stay
+  // fully editable (mark Not Done / Partially Done / not in scope as needed).
+  let rows=item.activities.map(a=>({activity:a,inScope:"Yes",status:"Done",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:rowColsFor(item.id,a,src)}));
   rows=rows.sort((x,y)=>(y.cols.length>0)-(x.cols.length>0)); // rows using optional columns on top
   return {id:"t_"+item.id+"_"+Date.now()+Math.floor(Math.random()*999),itemId:item.id,name:item.name,rows,note:"",critical:"",action:"",_src:src};
 }
@@ -1028,7 +1029,9 @@ function draftHasWork(){
     State.dwr||State.schedule||State.mandays||(State.signoff&&Object.keys(State.signoff).length));
 }
 // Visible save status in the top bar. The person must always KNOW their work is safe.
-let _saveFails=0, _retryTimer=null;
+// _cloudOK tracks whether the LATEST text save actually reached the cloud (vs device-only),
+// so "ready to download" can confirm the backup instead of assuming it.
+let _saveFails=0, _retryTimer=null, _cloudOK=false;
 function setSaveStatus(kind,text){
   const el=document.getElementById("save-status");if(!el)return;
   el.className="save-pill show "+kind;
@@ -1065,27 +1068,27 @@ async function pushDraftNow(force){
   DRAFT.saving=false;
   if(res&&res.protected){
     // The cloud kept a fuller version on purpose. Nothing is lost; don't retry-loop.
-    _saveFails=0;DRAFT.dirty=false;
-    setSaveStatus("saved","✓ Saved");
+    _saveFails=0;DRAFT.dirty=false;_cloudOK=true;
+    setSaveStatus("saved","✓ Saved to cloud");
     setTimeout(()=>{ if(!DRAFT.dirty&&!DRAFT.saving){const el=document.getElementById("save-status");if(el&&el.classList.contains("saved"))clearSaveStatus();} },2500);
     return;
   }
   if(res&&res.ok){
     DRAFT.id=res.id;DRAFT.kind=res.kind;State._expiresAt=res.expiresAt;
-    _saveFails=0;
+    _saveFails=0;_cloudOK=true;
     schedulePhotoSync();                 // text is safe; now sync photos best-effort (DRAFT.id is set)
-    setSaveStatus("saved","✓ Saved");
+    setSaveStatus("saved","✓ Saved to cloud");
     // fade the "Saved" pill after a moment (only if nothing new is pending)
     setTimeout(()=>{ if(!DRAFT.dirty&&!DRAFT.saving){const el=document.getElementById("save-status");if(el&&el.classList.contains("saved"))clearSaveStatus();} },2500);
   }else{
-    // SAVE FAILED - this must never be silent. Keep the work dirty, show a clear
-    // warning, and actively RETRY with backoff (don't wait for the next edit).
-    DRAFT.dirty=true;
+    // SAVE FAILED - this must never be silent, and must never look like success. Keep the work
+    // dirty, show an HONEST warning (device has it, cloud does not yet), and RETRY with backoff.
+    DRAFT.dirty=true;_cloudOK=false;
     _saveFails++;
-    setSaveStatus("failed","⚠ Not saved - retrying");
+    setSaveStatus("failed","⚠ Not yet in cloud - retrying");
     if(_saveFails===3){
       // after a few failures, tell the person loudly but calmly, once
-      toast("Cloud save is having trouble - your work is safe on this device. Keep this tab open; it will keep trying.",6000);
+      toast("Cloud save is having trouble - your work is safe on this device, but it is NOT in the cloud yet. Keep this tab open and connected; it will keep trying.",6000);
     }
     const delay=Math.min(30000, 3000*Math.pow(1.6,Math.min(_saveFails,6))); // backoff, capped 30s
     _retryTimer=setTimeout(()=>pushDraftNow(true),delay);
@@ -1623,7 +1626,7 @@ const App={
           <td>${sel(statO,r.status,`App.rset(${ti},${ri},'status',this.value)`)}</td>
           ${optCells}
           <td colspan="${commentColspan}"><input value="${E(r.comment)}" placeholder="Comment…" style="width:100%" oninput="App.rset(${ti},${ri},'comment',this.value)"/>${usesAny?"":addBtns(ri)}</td>
-          <td style="text-align:center"><button class="btn-danger" onclick="App.delRow(${ti},${ri})">✕</button></td>
+          <td style="text-align:center;white-space:nowrap"><button class="colx-add" title="Insert a new row right below this one" onclick="App.insertRowAfter(${ti},${ri})">+</button><br><button class="btn-danger" style="margin-top:3px" onclick="App.delRow(${ti},${ri})">✕</button></td>
         </tr>`;
       }
       // table has NO active optional columns at all -> only Scope/Status/Comment, plus add buttons
@@ -1632,7 +1635,7 @@ const App={
         <td>${sel(scopeO,r.inScope,`App.rset(${ti},${ri},'inScope',this.value)`)}</td>
         <td>${sel(statO,r.status,`App.rset(${ti},${ri},'status',this.value)`)}</td>
         <td><input value="${E(r.comment)}" placeholder="Comment…" style="width:100%" oninput="App.rset(${ti},${ri},'comment',this.value)"/>${addBtns(ri)}</td>
-        <td style="text-align:center"><button class="btn-danger" onclick="App.delRow(${ti},${ri})">✕</button></td>
+        <td style="text-align:center;white-space:nowrap"><button class="colx-add" title="Insert a new row right below this one" onclick="App.insertRowAfter(${ti},${ri})">+</button><br><button class="btn-danger" style="margin-top:3px" onclick="App.delRow(${ti},${ri})">✕</button></td>
       </tr>`;
     };
     const divider = (activeCols.length&&withRows.length&&woRows.length)
@@ -1688,6 +1691,14 @@ const App={
   rset(ti,ri,f,v){mark((f==="activity"?"activity edit":(f+" change")),"rset:"+ti+":"+ri+":"+f);State.tables[ti].rows[ri][f]=v;save();},
   tset(ti,f,v){mark(f==="name"?"item name edit":(f+" edit"),"tset:"+ti+":"+f);State.tables[ti][f]=v;save();},
   addRow(ti){mark("added a row");const t=State.tables[ti];t.rows.push({activity:"",inScope:"",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:newRowCols(t)});App._reflow(ti);save();App.renderMaint();},
+  // Insert a blank row DIRECTLY BELOW the row whose "+" was pressed (not at the bottom). It
+  // inherits that row's column setup so it lands right next to it in the same zone and stays
+  // put - no re-sorting that would fling it elsewhere.
+  insertRowAfter(ti,ri){mark("added a row");const t=State.tables[ti];if(!t||!Array.isArray(t.rows))return;
+    const src=t.rows[ri];const cols=(src&&Array.isArray(src.cols))?src.cols.slice():newRowCols(t);
+    const row={activity:"",inScope:"",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",replacedZP:"",comment:"",cols:cols};
+    const at=Math.max(0,Math.min(t.rows.length,(ri|0)+1));
+    t.rows.splice(at,0,row);save();App.renderMaint();},
   addRowNoCols(ti){mark("added a row");State.tables[ti].rows.push({activity:"",inScope:"",status:"",calibration:"",overhauled:"",serviced:"",tested:"",replaced:"",comment:"",cols:[]});App._reflow(ti);save();App.renderMaint();},
   delRow(ti,ri){const tb=State.tables[ti];if(!tb)return;if(tb.rows.length<=1){toast("At least one row required");return;}
     // guard: a point with text should never vanish on a stray click (the row ✕ sits next to the
@@ -1897,7 +1908,7 @@ const App={
       if(data.error)throw new Error(data.error);
       App._dwrStop();
       const groups=Array.isArray(data.groups)?data.groups:[];
-      State.dwr.groups=groups;State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.mode=mode;State.dwr.excluded=(typeof data.excluded==="number"?data.excluded:0);
+      State.dwr.groups=App._mergeComponentGroups(groups);State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.mode=mode;State.dwr.excluded=(typeof data.excluded==="number"?data.excluded:0);
       if(State.dwr.dataUrl)State.dwr.dataUrl="";   // raw PDF no longer needed - keep the draft light
       save();App.renderDWR();App.renderMaint();
       const nA=groups.reduce((s,g)=>s+(g.activities?g.activities.length:0),0);
@@ -1965,16 +1976,9 @@ const App={
         if(typeof data.excluded==="number")excludedTotal+=data.excluded;
       }
       App._dwrStop();
-      // merge groups with the same component; de-dup activities by text, keep {text,scope,date}
-      const byComp=new Map();
-      allGroups.forEach(g=>{const key=(g.component||"").trim();if(!key)return;
-        if(!byComp.has(key))byComp.set(key,new Map());
-        (g.activities||[]).forEach(a=>{const act=App._dwrAct(a);const t=act.text.trim();if(!t)return;const mp=byComp.get(key);
-          if(!mp.has(t)){mp.set(t,act);}
-          else{const prev=mp.get(t);
-            // keep the earliest valid date so cross-file duplicates order correctly (scope unchanged: first wins, as before)
-            if(App._isoDate(act.date)&&(!App._isoDate(prev.date)||act.date<prev.date))prev.date=act.date;}});});
-      const merged=[...byComp.entries()].map(([component,mp])=>({component,activities:[...mp.values()]})).filter(g=>g.activities.length);
+      // merge groups across all files/chunks: same component (and sub-components) collapse into
+      // one, activities de-duped by text with the earliest date kept. One component = one table.
+      const merged=App._mergeComponentGroups(allGroups);
       State.dwr.groups=merged;State.dwr.integrating=false;State.dwr.done=true;State.dwr.countdown="";State.dwr.phase="";State.dwr.excluded=excludedTotal;
       // The raw PDFs have done their job - drop their bytes now (keep names/count) so the draft
       // stops carrying tens of MB. This is what kept the cloud save failing and the tool slow
@@ -2028,6 +2032,35 @@ const App={
   _dwrAct(a){
     if(a&&typeof a==="object")return {text:(a.text||"").toString(),scope:(a.scope==="additional"?"additional":"in"),date:(a.date||"").toString()};
     return {text:(a||"").toString(),scope:"in",date:""};
+  },
+  // Collapse sub-component groups into their parent so a component yields ONE table, not five.
+  // Rule: if one component name's words are a word-prefix of another's (e.g. "Cylinder Head" vs
+  // "Cylinder Head Valves"), they are the same component - fold the longer into the shorter and
+  // keep the shorter name. Genuinely different areas ("Cooling Water Pump" vs "Cooling Water
+  // System") are not prefixes of each other, so they stay separate. Activities are de-duped by
+  // text (case-insensitive) with the earliest valid date kept, exactly as the per-component merge did.
+  _mergeComponentGroups(groups){
+    if(!Array.isArray(groups))return [];
+    const norm=s=>(s||"").toString().toLowerCase().replace(/[^a-z0-9 ]+/g," ").replace(/\s+/g," ").trim();
+    const isPrefix=(a,b)=>{ if(!a.length||a.length>=b.length)return false; for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false; return true; };
+    const addActs=(bucket,acts)=>{(acts||[]).forEach(raw=>{const a=App._dwrAct(raw);const t=(a.text||"").trim();if(!t)return;const k=t.toLowerCase();
+      if(!bucket.acts.has(k))bucket.acts.set(k,a);
+      else{const prev=bucket.acts.get(k); if(App._isoDate(a.date)&&(!App._isoDate(prev.date)||a.date<prev.date))prev.date=a.date;}
+    });};
+    const kept=[];
+    groups.forEach(g=>{
+      const name=((g&&g.component)||"").trim()||"General / Site Work";
+      const w=norm(name).split(" ").filter(Boolean);
+      let target=null;
+      for(const kg of kept){
+        if(norm(kg.name)===norm(name)){target=kg;break;}
+        if(isPrefix(kg.words,w)){target=kg;break;}                 // kept is the parent - merge this in
+        if(isPrefix(w,kg.words)){target=kg;target.name=name;target.words=w;break;} // this is the parent - adopt shorter name
+      }
+      if(!target){target={name,words:w,acts:new Map()};kept.push(target);}
+      addActs(target,(g&&g.activities)||[]);
+    });
+    return kept.map(k=>({component:k.name,activities:[...k.acts.values()]})).filter(g=>g.activities.length);
   },
   // default In-Scope + Status for a DWR row, from its scope source (editable afterwards)
   _dwrDefaults(scope){
@@ -3009,13 +3042,22 @@ ${text}`;
     const owner=draftOwner();
     const prevKind=DRAFT.kind, prevId=DRAFT.id;
     // save as a NEW downloaded draft (fresh id + timestamp -> re-downloads accumulate)
-    const res=await draftSave({owner,id:null,kind:"downloaded",code:(State.base&&State.base.code)||"",state:draftStateFull(),meta:draftMeta()});
-    if(res.ok){
-      DRAFT={kind:"downloaded",id:res.id,dirty:false,saving:false};
-      State._expiresAt=res.expiresAt;
+    let res; try{ res=await draftSave({owner,id:null,kind:"downloaded",code:(State.base&&State.base.code)||"",state:draftStateFull(),meta:draftMeta()}); }catch(e){ res={ok:false}; }
+    if(res&&(res.ok||res.protected)){
+      if(res.ok){DRAFT={kind:"downloaded",id:res.id,dirty:false,saving:false};State._expiresAt=res.expiresAt;}
+      _cloudOK=true;
       // if it had been a halfway draft, remove that halfway entry (it's no longer halfway)
-      if(prevKind==="halfway"&&prevId){try{await draftDelete(owner,"halfway",prevId);}catch(e){}}
+      if(prevKind==="halfway"&&prevId&&res.ok){try{await draftDelete(owner,"halfway",prevId);}catch(e){}}
       toast("Saved to your Downloaded drafts");
+    }else{
+      // The file reached the person's device, but the cloud copy did NOT save. Do NOT delete the
+      // halfway draft, keep the text syncing in the background, and say so plainly - nobody should
+      // walk away believing it is backed up when it isn't.
+      _cloudOK=false;DRAFT.dirty=true;_saveFails=0;
+      setSaveStatus("failed","⚠ Downloaded - not yet in cloud, retrying");
+      alert("Your report downloaded to THIS DEVICE successfully.\n\nBut the cloud backup did not complete yet, so it is NOT in the cloud. Please stay on this page with a working connection - it will keep trying on its own. You can also click the save status in the top bar to retry.");
+      if(_retryTimer){clearTimeout(_retryTimer);}
+      _retryTimer=setTimeout(()=>pushDraftNow(true),2000);
     }
     // Log the download permanently for the usage report (survives the 8-day draft delete).
     try{
