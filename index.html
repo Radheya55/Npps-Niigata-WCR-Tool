@@ -2132,13 +2132,22 @@ const App={
     const comps=_components();                               // clubbed: one entry per component
     const usedComp=new Set(State.tables.map(t=>t.component).filter(Boolean));let body="";
     const dwrOn=!!(State.dwr&&State.dwr.done&&State.dwr.groups&&State.dwr.groups.length);
-    curSections().forEach(sec=>{const cs=comps.map((c,ci)=>({c,ci})).filter(x=>x.c.section===sec);if(!cs.length)return;
+    const indexed=comps.map((c,ci)=>({c,ci}));
+    const isDwr=x=>dwrOn&&!!App.dwrGroupForComponent(x.c);   // does this component appear in the DWRs?
+    const rowHtml=({c,ci})=>{const a=usedComp.has(c.key);
+      const yellow=dwrOn&&!a&&isDwr({c});
+      const tag=a?' <em style="font-size:11px;color:#8aa">- added</em>':(yellow?' <em class="dwr-tag">● in DWRs</em>':'');
+      return `<label class="pick-row ${a?'disabled':''} ${yellow?'dwr-hit':''}"><input type="checkbox" data-comp="${ci}" ${a?'checked disabled':''}/><span>${E(c.name)}${tag}</span></label>`;};
+    // 1) every DWR-matched component clubbed together at the TOP (most people pick only these)
+    const matched=dwrOn?indexed.filter(isDwr):[];
+    if(matched.length){
+      body+=`<div class="pick-sec" style="color:var(--amber)">From your DWRs</div>`;
+      matched.forEach(x=>{body+=rowHtml(x);});
+    }
+    // 2) everything else, still grouped by its proper section (DWR-matched ones skipped - they're above)
+    curSections().forEach(sec=>{const cs=indexed.filter(x=>x.c.section===sec&&!isDwr(x));if(!cs.length)return;
       body+=`<div class="pick-sec">${E(sec)}</div>`;
-      cs.forEach(({c,ci})=>{const a=usedComp.has(c.key);
-        const m=dwrOn?App.dwrGroupForComponent(c):null;
-        const yellow=m&&!a;
-        const tag=a?' <em style="font-size:11px;color:#8aa">- added</em>':(yellow?' <em class="dwr-tag">● in DWRs</em>':'');
-        body+=`<label class="pick-row ${a?'disabled':''} ${yellow?'dwr-hit':''}"><input type="checkbox" data-comp="${ci}" ${a?'checked disabled':''}/><span>${E(c.name)}${tag}</span></label>`;});});
+      cs.forEach(x=>{body+=rowHtml(x);});});
     // unmatched DWR groups -> approve-to-add
     let extra="";
     if(dwrOn){
@@ -3487,8 +3496,11 @@ ${text}`;
           type:(li.ext||"jpg"),data:li.bytes,
           transformation:{width:li.w,height:li.h},
           floating:{
+            // Pin to the PAGE's top-right corner (absolute), not the text line - line-relative
+            // positioning drifts between Word/Google Docs and let the logo touch the rule. 0.18"
+            // down from the page top sits it cleanly in the corner, clear of the orange rule, on every page.
             horizontalPosition:{relative:dx.HorizontalPositionRelativeFrom.MARGIN,align:dx.HorizontalPositionAlign.RIGHT},
-            verticalPosition:{relative:dx.VerticalPositionRelativeFrom.PARAGRAPH,offset:0},
+            verticalPosition:{relative:dx.VerticalPositionRelativeFrom.PAGE,offset:164592},
             wrap:{type:dx.TextWrappingType.NONE},
             allowOverlap:true,behindDocument:false
           }
