@@ -2144,23 +2144,23 @@ const App={
       body+=`<div class="pick-sec" style="color:var(--amber)">From your DWRs</div>`;
       matched.forEach(x=>{body+=rowHtml(x);});
     }
-    // 2) everything else, still grouped by its proper section (DWR-matched ones skipped - they're above)
-    curSections().forEach(sec=>{const cs=indexed.filter(x=>x.c.section===sec&&!isDwr(x));if(!cs.length)return;
-      body+=`<div class="pick-sec">${E(sec)}</div>`;
-      cs.forEach(x=>{body+=rowHtml(x);});});
-    // unmatched DWR groups -> approve-to-add
-    let extra="";
+    // 2) DWR components NOT in your item list -> approve-to-add, kept at the TOP too (right under
+    //    the matched ones) so nobody misses them by not scrolling down.
     if(dwrOn){
       const um=App.dwrUnmatchedGroups();
       if(um.length){
-        extra=`<div class="pick-sec" style="margin-top:12px;color:var(--amber)">From DWRs - not in your item list (tick to create)</div>`;
+        body+=`<div class="pick-sec" style="margin-top:12px;color:var(--amber)">From DWRs - not in your item list (tick to create)</div>`;
         um.forEach((g,gi)=>{
-          extra+=`<label class="pick-row dwr-hit"><input type="checkbox" data-dwr="${gi}"/><span><input class="dwr-name" data-dwr-name="${gi}" value="${E(g.component)}" style="background:#1b2b33;border:1px solid var(--line2);color:var(--ink);border-radius:6px;padding:3px 7px;font-size:12px;width:240px" onclick="event.preventDefault();event.stopPropagation();"/> <em style="font-size:11px;color:#8aa">${g.activities.length} activity(ies)</em></span></label>`;
+          body+=`<label class="pick-row dwr-hit"><input type="checkbox" data-dwr="${gi}"/><span><input class="dwr-name" data-dwr-name="${gi}" value="${E(g.component)}" style="background:#1b2b33;border:1px solid var(--line2);color:var(--ink);border-radius:6px;padding:3px 7px;font-size:12px;width:240px" onclick="event.preventDefault();event.stopPropagation();"/> <em style="font-size:11px;color:#8aa">${g.activities.length} activity(ies)</em></span></label>`;
         });
       }
     }
+    // 3) everything else, still grouped by its proper section (DWR ones skipped - they're above)
+    curSections().forEach(sec=>{const cs=indexed.filter(x=>x.c.section===sec&&!isDwr(x));if(!cs.length)return;
+      body+=`<div class="pick-sec">${E(sec)}</div>`;
+      cs.forEach(x=>{body+=rowHtml(x);});});
     const m=document.createElement("div");m.className="modal-bg";m.id="picker";
-    m.innerHTML=`<div class="modal"><div class="mh"><strong>Select items worked on</strong><span class="spacer"></span><button type="button" class="btn-danger" id="pk-x">✕</button></div><div class="mb">${body}${extra}</div><div class="mf"><button type="button" class="btn-ghost btn-sm" id="pk-cancel">Cancel</button><button type="button" class="btn" id="pk-add">Add selected tables</button></div></div>`;
+    m.innerHTML=`<div class="modal"><div class="mh"><strong>Select items worked on</strong><span class="spacer"></span><button type="button" class="btn-danger" id="pk-x">✕</button></div><div class="mb">${body}</div><div class="mf"><button type="button" class="btn-ghost btn-sm" id="pk-cancel">Cancel</button><button type="button" class="btn" id="pk-add">Add selected tables</button></div></div>`;
     document.body.appendChild(m);
     m.querySelector("#pk-x").addEventListener("click",App.closePicker);
     m.querySelector("#pk-cancel").addEventListener("click",App.closePicker);
